@@ -13,6 +13,17 @@ import pdfplumber
 from pdf2image import convert_from_bytes
 import pytesseract
 
+# Import bank proof verification module
+from bank_proof_verification import verify_bank_proof, validate_passbook_fields
+
+# Import Gemini extraction module
+try:
+    from gemini_extraction import extract_with_gemini, normalize_gemini_extracted_data
+    GEMINI_EXTRACTION_AVAILABLE = True
+except ImportError:
+    GEMINI_EXTRACTION_AVAILABLE = False
+    logger.warning("Gemini extraction module not available")
+
 
 # Configure logging
 logging.basicConfig(
@@ -23,9 +34,9 @@ logger = logging.getLogger("card_verification_api")
 
 
 app = FastAPI(
-    title="Credit Card Verification API",
+    title="Document Verification API",
     version="1.0.0",
-    description="API to verify credit card details using strict and fuzzy matching rules.",
+    description="API to verify credit card and bank proof documents using strict and fuzzy matching rules.",
 )
 
 # CORS config so frontend (e.g. http://localhost:6001) can call the API from browser
@@ -51,6 +62,31 @@ class CardVerificationResponse(BaseModel):
     bank_match: Optional[bool] = None
     bank_score: Optional[float] = None
     details: Optional[Dict[str, Any]] = None
+
+
+class BankProofVerificationResponse(BaseModel):
+    verification_status: str
+    account_number_match: bool
+    ifsc_match: bool
+    bank_name_match: bool
+    branch_name_match: bool
+    bank_name_score: float
+    branch_name_score: float
+    extracted_data: Dict[str, Optional[str]]
+    details: Optional[Dict[str, Any]] = None
+
+
+class FieldValidationResult(BaseModel):
+    extracted_value: Optional[str] = None
+    similarity_score: float
+    status: str
+
+
+class PassbookValidationResponse(BaseModel):
+    account_holder_name: FieldValidationResult
+    account_number: FieldValidationResult
+    ifsc_code: FieldValidationResult
+    bank_name: FieldValidationResult
 
 
 # Matches 13–19 digits, allowing spaces or hyphens between them (e.g. 4111 1111 1111 1111)
@@ -229,19 +265,34 @@ async def verify_card_from_pdf(
         )
 
     data = await file.read()
+    
+    # Try Gemini extraction first (if available)
+    gemini_data = None
+    if GEMINI_EXTRACTION_AVAILABLE:
+        try:
+            gemini_raw = extract_with_gemini(data, file.content_type)
+            if gemini_raw:
+                gemini_data = normalize_gemini_extracted_data(gemini_raw)
+                logger.info("Gemini extraction successful, using Gemini data")
+        except Exception as e:
+            logger.warning("Gemini extraction failed, falling back to OCR: %s", e)
+    
+    # Extract text from document (for fallback OCR extraction)
     text = extract_text_from_pdf_bytes(data)
 
-    if not text.strip():
-        return CardVerificationResponse(
-            status="error",
-            card_number_match=False,
-            details={"message": "Could not extract any text from the PDF."},
-        )
-
-    # 1. Extract and compare card number
-    pdf_card_number = find_card_number_in_text(text)
+    # Extract card number and bank name
+    # Use Gemini data if available, otherwise use OCR/regex extraction
+    if gemini_data and gemini_data.get("credit_card_number"):
+        # Use Gemini-extracted card number
+        pdf_card_number = gemini_data.get("credit_card_number")
+        extraction_method = "Gemini"
+    else:
+        # Fallback to traditional OCR/regex extraction
+        pdf_card_number = find_card_number_in_text(text)
+        extraction_method = "OCR/Regex"
+    
     if not pdf_card_number:
-        logger.info("No card number detected in uploaded PDF")
+        logger.info("No card number detected in uploaded PDF (%s)", extraction_method)
         return CardVerificationResponse(
             status="fail",
             card_number_match=False,
@@ -252,9 +303,21 @@ async def verify_card_from_pdf(
     card_number_match = pdf_card_number == normalized_input_card
 
     # 2. Fuzzy bank name comparison
-    bank_result = find_best_bank_match_in_text(text, bank_name)
-    bank_score = bank_result["score"]
-    bank_match = bool(bank_score >= 85.0)
+    # Use Gemini bank name if available, otherwise use OCR text search
+    if gemini_data and gemini_data.get("bank_name"):
+        # Use Gemini-extracted bank name for fuzzy matching
+        # Still use existing fuzzy matching logic (unchanged)
+        pdf_bank_name = gemini_data.get("bank_name")
+        normalized_input = normalize_bank_string(bank_name)
+        normalized_pdf = normalize_bank_string(pdf_bank_name)
+        bank_score = fuzz.token_sort_ratio(normalized_pdf, normalized_input) if normalized_input and normalized_pdf else 0.0
+        bank_match = bool(bank_score >= 85.0)
+        bank_result = {"best_candidate": pdf_bank_name, "score": bank_score}
+    else:
+        # Fallback to traditional OCR text search with fuzzy matching
+        bank_result = find_best_bank_match_in_text(text, bank_name)
+        bank_score = bank_result["score"]
+        bank_match = bool(bank_score >= 85.0)
 
     if card_number_match and bank_match:
         status = "match"
@@ -262,7 +325,8 @@ async def verify_card_from_pdf(
         status = "fail"
 
     logger.info(
-        "PDF verification result - status=%s, card_number_match=%s, bank_match=%s, bank_score=%.2f",
+        "PDF verification result (%s) - status=%s, card_number_match=%s, bank_match=%s, bank_score=%.2f",
+        extraction_method,
         status,
         card_number_match,
         bank_match,
@@ -281,6 +345,247 @@ async def verify_card_from_pdf(
         },
     )
 
+
+@app.post("/verify-bank-proof", response_model=BankProofVerificationResponse)
+async def verify_bank_proof_endpoint(
+    file: UploadFile = File(...),
+    account_number: str = Form(...),
+    ifsc_code: str = Form(...),
+    bank_name: str = Form(...),
+    branch_name: str = Form(...),
+) -> BankProofVerificationResponse:
+    """
+    Verify bank proof document by uploading a PDF or image file.
+    
+    The API extracts the following fields from the document:
+    - Account Number
+    - IFSC Code
+    - Bank Name
+    - Branch Name
+    
+    Verification rules:
+    - Account Number: Must match exactly (after normalization)
+    - IFSC Code: Must match exactly (case insensitive)
+    - Bank Name: Fuzzy match >= 85
+    - Branch Name: Fuzzy match >= 80
+    
+    Returns VERIFIED only if all conditions are met, otherwise FAILED.
+    
+    Args:
+        file: PDF or image file (JPEG, PNG, etc.)
+        account_number: User-provided account number
+        ifsc_code: User-provided IFSC code
+        bank_name: User-provided bank name
+        branch_name: User-provided branch name
+        
+    Returns:
+        BankProofVerificationResponse with verification results
+    """
+    logger.info("Received bank proof document upload: filename=%s", file.filename)
+    
+    # Validate file type
+    content_type = file.content_type or ""
+    supported_types = [
+        "application/pdf",
+        "application/x-pdf",
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/tiff",
+        "image/bmp",
+    ]
+    
+    if content_type not in supported_types:
+        return BankProofVerificationResponse(
+            verification_status="FAILED",
+            account_number_match=False,
+            ifsc_match=False,
+            bank_name_match=False,
+            branch_name_match=False,
+            bank_name_score=0.0,
+            branch_name_score=0.0,
+            extracted_data={
+                "account_number": None,
+                "ifsc_code": None,
+                "bank_name": None,
+                "branch_name": None,
+            },
+            details={"message": f"Unsupported file type: {content_type}. Supported types: PDF, JPEG, PNG, TIFF, BMP."},
+        )
+    
+    # Validate inputs
+    if not account_number or not account_number.strip():
+        return BankProofVerificationResponse(
+            verification_status="FAILED",
+            account_number_match=False,
+            ifsc_match=False,
+            bank_name_match=False,
+            branch_name_match=False,
+            bank_name_score=0.0,
+            branch_name_score=0.0,
+            extracted_data={
+                "account_number": None,
+                "ifsc_code": None,
+                "bank_name": None,
+                "branch_name": None,
+            },
+            details={"message": "Account number is required."},
+        )
+    
+    if not ifsc_code or not ifsc_code.strip():
+        return BankProofVerificationResponse(
+            verification_status="FAILED",
+            account_number_match=False,
+            ifsc_match=False,
+            bank_name_match=False,
+            branch_name_match=False,
+            bank_name_score=0.0,
+            branch_name_score=0.0,
+            extracted_data={
+                "account_number": None,
+                "ifsc_code": None,
+                "bank_name": None,
+                "branch_name": None,
+            },
+            details={"message": "IFSC code is required."},
+        )
+    
+    if not bank_name or not bank_name.strip():
+        return BankProofVerificationResponse(
+            verification_status="FAILED",
+            account_number_match=False,
+            ifsc_match=False,
+            bank_name_match=False,
+            branch_name_match=False,
+            bank_name_score=0.0,
+            branch_name_score=0.0,
+            extracted_data={
+                "account_number": None,
+                "ifsc_code": None,
+                "bank_name": None,
+                "branch_name": None,
+            },
+            details={"message": "Bank name is required."},
+        )
+    
+    if not branch_name or not branch_name.strip():
+        return BankProofVerificationResponse(
+            verification_status="FAILED",
+            account_number_match=False,
+            ifsc_match=False,
+            bank_name_match=False,
+            branch_name_match=False,
+            bank_name_score=0.0,
+            branch_name_score=0.0,
+            extracted_data={
+                "account_number": None,
+                "ifsc_code": None,
+                "bank_name": None,
+                "branch_name": None,
+            },
+            details={"message": "Branch name is required."},
+        )
+    
+    # Read file data
+    try:
+        data = await file.read()
+    except Exception as e:
+        logger.exception("Failed to read file: %s", e)
+        return BankProofVerificationResponse(
+            verification_status="FAILED",
+            account_number_match=False,
+            ifsc_match=False,
+            bank_name_match=False,
+            branch_name_match=False,
+            bank_name_score=0.0,
+            branch_name_score=0.0,
+            extracted_data={
+                "account_number": None,
+                "ifsc_code": None,
+                "bank_name": None,
+                "branch_name": None,
+            },
+            details={"message": f"Failed to read file: {str(e)}"},
+        )
+    
+    # Perform verification
+    try:
+        result = verify_bank_proof(
+            document_data=data,
+            content_type=content_type,
+            account_number_input=account_number,
+            ifsc_input=ifsc_code,
+            bank_name_input=bank_name,
+            branch_name_input=branch_name,
+        )
+        
+        return BankProofVerificationResponse(**result)
+    
+    except Exception as e:
+        logger.exception("Verification failed: %s", e)
+        return BankProofVerificationResponse(
+            verification_status="FAILED",
+            account_number_match=False,
+            ifsc_match=False,
+            bank_name_match=False,
+            branch_name_match=False,
+            bank_name_score=0.0,
+            branch_name_score=0.0,
+            extracted_data={
+                "account_number": None,
+                "ifsc_code": None,
+                "bank_name": None,
+                "branch_name": None,
+            },
+            details={"message": f"Verification error: {str(e)}"},
+        )
+
+
+@app.post("/validate-passbook-pdf", response_model=PassbookValidationResponse)
+async def validate_passbook_pdf(
+    file: UploadFile = File(...),
+    account_holder_name: str = Form(...),
+    account_number: str = Form(...),
+    ifsc_code: str = Form(...),
+    bank_name: str = Form(...),
+) -> PassbookValidationResponse:
+    """
+    Dynamically validate any bank passbook PDF by comparing user-entered fields
+    against text extracted from the document.
+
+    This endpoint does not rely on bank-specific templates and works purely
+    from the extracted text plus fuzzy matching.
+    """
+    logger.info("Received passbook PDF for dynamic validation: filename=%s", file.filename)
+
+    if file.content_type not in ("application/pdf", "application/x-pdf"):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": "Only PDF files are supported for passbook validation.",
+            },
+        )
+
+    data = await file.read()
+
+    try:
+        result = validate_passbook_fields(
+            document_data=data,
+            content_type=file.content_type,
+            account_holder_name_input=account_holder_name,
+            account_number_input=account_number,
+            ifsc_input=ifsc_code,
+            bank_name_input=bank_name,
+        )
+        return PassbookValidationResponse(**result)
+    except Exception as e:
+        logger.exception("Dynamic passbook validation failed: %s", e)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": f"Validation error: {str(e)}",
+            },
+        )
 
 @app.get("/health")
 async def health_check():
